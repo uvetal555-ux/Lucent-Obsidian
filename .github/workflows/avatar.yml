@@ -153,8 +153,16 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
-          test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/Ayoub-Yone/Lucent-Obsidian/releases/latest" --jq .tag_name)" = "v$VERSION"
+          upstream=Ayoub-Yone/Lucent-Obsidian
+          # A new upstream release during compilation belongs to the next run.
+          # Reject deleted, withdrawn, retagged, superseded or stale builds.
+          test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$GITHUB_SHA" || { echo "::error::Fork changed since build"; exit 1; }
+          stable=$(gh api "repos/$upstream/releases/tags/v$VERSION" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          test "$stable" = "v$VERSION" || { echo "::error::Upstream release withdrawn"; exit 1; }
+          test "$(gh api "repos/$upstream/commits/$stable" --jq .sha)" = "$SOURCE_SHA" || { echo "::error::Upstream tag moved"; exit 1; }
+          releases=$(gh api "repos/$repo/releases?per_page=100")
+          previous=$(jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name' <<<"$releases" | sed -nE 's/^avatar-v([0-9]+\.[0-9]+\.[0-9]+)-[a-f0-9]+$/\1/p' | sort -V | tail -1)
+          test "$(printf '%s\n' "${previous:-0.0.0}" "$VERSION" | sort -V | tail -1)" = "$VERSION" || { echo "::error::Newer fork release already exists"; exit 1; }
           name="LucentAvatar_${VERSION}_x64-setup.exe"
           mv LucentAvatar-setup.exe "$name"
           mv LucentAvatar-setup.exe.minisig "$name.minisig"
