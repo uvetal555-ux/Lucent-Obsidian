@@ -228,6 +228,7 @@ struct StartMenu {
     /// The profiles row above the options, a right-clicked profile's Rename / Delete bar (Delete asked once more),
     /// and a profile being renamed (old name, typed text).
     profiles_open: bool,
+    avatar_open: bool,
     profile_bar: Option<String>,
     profile_del_armed: bool,
     profile_renaming: Option<(String, String)>,
@@ -460,6 +461,18 @@ impl StartMenu {
     fn keys(&mut self, ui: &mut Ui) {
         let cx = ui.cx;
         for k in ui.keys() {
+            if self.avatar_open {
+                self.avatar_open = false;
+                match k {
+                    KeyIn::Escape => continue,
+                    KeyIn::Enter => {
+                        ui.act(Act::ChangeAvatar { remove: false, lang: cx.lang });
+                        ui.close_flyout = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             // Renaming a profile: the keys edit its name; Enter keeps it, Esc drops it.
             if let Some((old, name)) = self.profile_renaming.as_mut() {
                 match k {
@@ -1188,9 +1201,43 @@ impl StartMenu {
             ui.close_flyout = true;
         }
         let ax = ui.at(acc, 6.0, 28.0);
-        ui.quad(lucent_render::Quad::new(ax, cy - crate::widgets::ls(14.0), 28.0, 28.0, [1.0, 1.0, 1.0, 0.92]).radius(14.0));
-        ui.glyph('', 13.0, ax + 14.0, cy, [0.1, 0.1, 0.12, 1.0]);
+        let photo = cx.data.get("start:avatar");
+        let face = [ax, cy - crate::widgets::ls(14.0), 28.0, 28.0];
+        if photo.is_null() || !ui.picture(text(photo, "key"), text(photo, "src"), face, true, 14.0) {
+            ui.quad(lucent_render::Quad::new(ax, face[1], 28.0, 28.0, [1.0, 1.0, 1.0, 0.92]).radius(14.0));
+            ui.glyph('', 13.0, ax + 14.0, cy, [0.1, 0.1, 0.12, 1.0]);
+        }
         ui.label(&user, 13.0, 500, ui.at(acc, 42.0, aw - 48.0), aw - 48.0, cy, Align::Start, cx.theme.text);
+        // Use the existing footer for actions, just as the grid uses its header for pinning.
+        // Never paint text over the other controls or move the account hit target.
+        if ui.clicked_with(acc, Button::Right) {
+            self.avatar_open = !self.avatar_open;
+        } else if ui.enabled && ui.input.release.is_some_and(|(x, y, _)| !inside(band, (x, y))) {
+            self.avatar_open = false;
+        }
+        if self.avatar_open {
+            let (choose, remove, _) = super::avatar::labels(cx.lang);
+            let close = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
+            let mut end = if cx.rtl { close[0] + QUICK + 6.0 } else { close[0] - 6.0 };
+            if !photo.is_null() {
+                let (b, go) = ui.pill_button(end, cy, remove, 12.0, !cx.rtl);
+                end = if cx.rtl { b[0] + b[2] + 6.0 } else { b[0] - 6.0 };
+                if go {
+                    ui.act(Act::ChangeAvatar { remove: true, lang: cx.lang });
+                    self.avatar_open = false;
+                }
+            }
+            if ui.pill_button(end, cy, choose, 12.0, !cx.rtl).1 {
+                ui.act(Act::ChangeAvatar { remove: false, lang: cx.lang });
+                self.avatar_open = false;
+                ui.close_flyout = true;
+            }
+            if ui.icon_button(close, glyph::CLOSE, 13.0, cx.theme.text, None) {
+                self.avatar_open = false;
+            }
+            ui.moving |= !self.avatar_open;
+            return y + h - top;
+        }
         let p = [ui.at(r, r[2] - QUICK, QUICK), cy - QUICK / 2.0, QUICK, QUICK];
         let lit = (self.power_open || self.armed.is_some()).then_some(cx.theme.card_hover);
         if ui.icon_button(p, glyph::POWER, 15.0, cx.theme.text, lit) {
@@ -1280,6 +1327,7 @@ impl DockWidget for StartMenu {
         acts.push(Act::LoadNote(NOTE.into()));
         acts.push(Act::LoadNote(ORDER_NOTE.into()));
         acts.push(Act::LoadProfiles);
+        acts.push(Act::LoadAvatar);
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -1478,7 +1526,7 @@ mod tests {
         m.opened(&mut acts);
         assert!(m.query.is_empty() && !m.all_apps && !m.power_open && m.armed.is_none());
         assert!(m.held[0].is_some());
-        assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadProfiles]);
+        assert_eq!(acts, [Act::AllApps, Act::LoadNote(NOTE.into()), Act::LoadNote(ORDER_NOTE.into()), Act::LoadProfiles, Act::LoadAvatar]);
     }
 
     #[test]

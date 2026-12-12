@@ -1,0 +1,4 @@
+fork.pub binary
+fork-check.sig -text
+*.yml text eol=lf
+*.sh text eol=lf

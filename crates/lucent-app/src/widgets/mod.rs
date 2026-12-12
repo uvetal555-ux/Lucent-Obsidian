@@ -19,6 +19,7 @@ pub mod format;
 pub mod ui;
 
 mod activity;
+mod avatar;
 pub mod ai;
 pub(crate) mod audio;
 pub mod brand;

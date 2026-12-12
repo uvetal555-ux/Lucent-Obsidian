@@ -1,11 +1,25 @@
-# Lucent Obsidian
+# Lucent Obsidian · Avatar
+
+Неофициальная сборка [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian) для Windows 10 и 11 x64. [Скачать из Releases](https://github.com/uvetal555-ux/Lucent-Obsidian/releases/latest) · [Статус сборки](https://github.com/uvetal555-ux/Lucent-Obsidian/actions/workflows/avatar.yml)
+
+Скачайте установщик `LucentAvatar_<версия>_x64-setup.exe`. Он заменяет существующую установку Lucent. В меню «Пуск» нажмите правой кнопкой на аватар или имя и выберите «Выбрать фото…». Чтобы вернуть значок, нажмите «Убрать фото». Левый клик открывает параметры учётной записи Windows.
+
+Копия 128×128 хранится в `%LOCALAPPDATA%\lucent-obsidian\start-avatar.png`. Фото остаётся на устройстве. При запуске и затем раз в три часа приложение проверяет обновления этого форка через GitHub Releases. GitHub получает обычные данные сетевого запроса, включая IP и версию приложения. Установку запускает пользователь. Перед установкой Lucent проверяет SHA-256 и подпись Minisign по [открытому ключу форка](fork.pub). Подпись обновления не заменяет Windows Authenticode. Официальный установщик вернёт исходный канал обновлений и уберёт доработки.
+
+### Как обновляется форк
+
+Каждые шесть часов GitHub Actions проверяет стабильный релиз автора. На отдельной машине сборки изменения в `crates/` и `packaging/` относительно коммита из `fork.base` переносятся на точный коммит релиза. Ветка main хранит исходную базу и правки. Исходный коммит каждой сборки указан в описании релиза. При конфликте, ошибке тестов или подписи выпуск останавливается. Можно исправить конфликт, обновить базу вместе с правками и повторить запуск через Actions. Неизменившийся опубликованный выпуск пропускается. Для перехода через встроенное обновление нужна более новая версия.
+
+Код тестируется без доступа к ключу. Подписание работает в отдельном задании с секретом `LUCENT_MINISIGN_KEY`. Для ручной проверки скачайте установщик, одноимённый файл `.minisig` и `fork.pub`, затем выполните `minisign -Vm <имя-установщика> -p fork.pub`.
+
+## Original project by Ayoub-Yone
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine.
 
-### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
+### [Download the Avatar fork for Windows](https://github.com/uvetal555-ux/Lucent-Obsidian/releases/latest)
 
-1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
-2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
+1. On that page, under **Assets**, download `LucentAvatar_<version>_x64-setup.exe`.
+2. Verify its Minisign signature with the fork's public key before installation.
 3. The bar appears at the bottom of the screen. Press **Ctrl + Alt + Shift + R** at any time to get the Windows taskbar back.
 
 [Join the Discord](https://discord.gg/y2U57CQ5CC) · [Support the project on Ko-fi](https://ko-fi.com/ayoubyone)
@@ -25,7 +39,7 @@ A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next ve
 
 ## Coming from Lucent
 
-Press the update button in Lucent's Settings, or run the installer above. Lucent Obsidian takes its place: the old app is uninstalled and your settings, pinned apps, widgets and pictures are copied on the first start. The old data stays in `%APPDATA%\lucent` as a backup.
+Run the fork installer above. Lucent Obsidian takes the old app's place. Your settings, pinned apps, widgets and pictures are copied on the first start. The old data stays in `%APPDATA%\lucent` as a backup.
 
 If you installed Lucent with the `.msi` file, Windows asks for administrator rights to remove it.
 
@@ -42,10 +56,10 @@ Not in Lucent Obsidian yet: tray icons kept on the bar, custom CSS, and recipe i
 
 ## Verify the download
 
-Each release's notes give the SHA-256 hash of the installer. To compare:
+Each release includes a SHA256SUMS file with the installer hash. To compare:
 
 ```powershell
-Get-FileHash .\LucentObsidian_*_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\LucentAvatar_*_x64-setup.exe -Algorithm SHA256
 ```
 
 ## Build from source

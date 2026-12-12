@@ -166,6 +166,8 @@ pub enum Act {
     Uninstall(String, String),
     /// Profiles: an operation (main.rs), or a read into the data key `profiles` ({ active, names }).
     Profile(ProfileOp),
+    LoadAvatar,
+    ChangeAvatar { remove: bool, lang: lucent_core::i18n::Lang },
     LoadProfiles,
     /// Lucent's own settings (the Step 4 hook; main.rs runs it).
     LucentSettings,
@@ -466,7 +468,7 @@ fn refresh_all(host: &HostRef, rt: &tokio::runtime::Handle) {
 /// The Start button picture: picked in Windows' dialog, checked and copied by `storage::media` (the previous one
 /// goes), then saved like any setting.
 /// Windows' Open dialog, then the file's extension and bytes (size-checked); None when cancelled.
-fn pick_bytes(owner: isize, title: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+pub(super) fn pick_bytes(owner: isize, title: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     let Some(path) = crate::overlay::pick_image(owner, title)? else { return Ok(None) };
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
@@ -802,6 +804,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
+        Act::LoadAvatar => super::avatar::load(host),
+        Act::ChangeAvatar { remove, lang } => {
+            let host = host.clone();
+            slow("avatar", move || {
+                let (title, reset, error) = super::avatar::labels(lang);
+                report(if remove { reset } else { title }, super::avatar::change(&host, remove, title).map_err(|_| error.to_string()));
+            });
+        }
         Act::Secret(name, v) => {
             report("secret", secrets::set(host.db(), name, &v));
             emit("secrets", value(&secrets::names(host.db())));

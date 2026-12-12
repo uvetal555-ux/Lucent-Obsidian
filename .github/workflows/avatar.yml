@@ -1,0 +1,170 @@
+name: Lucent Avatar
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+  push:
+    branches: [main]
+    paths: ['crates/**', 'packaging/**', 'fork.*', 'fork-check.sig', '.github/workflows/avatar.yml', 'scripts/avatar-*']
+permissions:
+  contents: read
+concurrency:
+  group: lucent-avatar
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'uvetal555-ux/Lucent-Obsidian' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      source: ${{ steps.release.outputs.source }}
+      tag: ${{ steps.release.outputs.tag }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - name: Find a stable upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=Ayoub-Yone/Lucent-Obsidian
+          latest=$(gh api "repos/$upstream/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${latest#v}"
+          source=$(gh api "repos/$upstream/commits/$latest" --jq .sha)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          tag="avatar-$latest-${GITHUB_SHA:0:12}"
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          build=true
+          if jq -e --arg tag "$tag" 'any(.[]; .tag_name == $tag and (.draft|not))' <<<"$releases" >/dev/null; then
+            build=false
+          fi
+          echo "Upstream $latest ($source) · $tag · build=$build" >> "$GITHUB_STEP_SUMMARY"
+          printf 'version=%s\nsource=%s\ntag=%s\nbuild=%s\n' "$version" "$source" "$tag" "$build" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      CARGO_TARGET_DIR: C:\BuildCache\lucent-avatar
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply fork changes to the exact upstream commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(cat fork.base | tr -d '\r\n')
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags https://github.com/Ayoub-Yone/Lucent-Obsidian.git "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$base" "$SOURCE_SHA"
+          git diff --binary --full-index "$base" HEAD -- crates packaging > ../avatar.patch
+          git switch --detach "$SOURCE_SHA"
+          git checkout "$GITHUB_SHA" -- .gitattributes
+          git checkout "$GITHUB_SHA" -- fork.pub fork-check.sig LUCIDE-LICENSE.txt scripts/avatar-notices.py
+          git apply --3way --index ../avatar.patch || { echo "::error::Conflict with v$VERSION. Rebase the fork changes before releasing."; exit 1; }
+          git diff --cached --check
+          git grep -q 'start:avatar' -- crates/lucent-app/src/widgets/start.rs
+          git grep -q 'uvetal555-ux/Lucent-Obsidian/releases/latest/download/latest.json' -- crates/lucent-core/src/updater.rs
+      - name: Verify the version and run Windows tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
+          $meta = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if (($meta.packages | Where-Object name -EQ 'lucent-app').version -ne $env:VERSION) { throw 'Release version mismatch' }
+          cargo test --locked --profile dist -p lucent-app | Tee-Object -FilePath "$env:RUNNER_TEMP/results.txt"
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          foreach ($case in 'account_photo_actions_in_the_start_flyout','avatar_channel_verifies_the_fork_key_and_rejects_tampering','save_replace_and_remove','crop_and_picture_cache') {
+            if (!(Select-String -Quiet -Path "$env:RUNNER_TEMP/results.txt" -Pattern "$case \.\.\. ok")) { throw "Required test missing: $case" }
+          }
+      - name: Build Windows x64 and package with notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --profile dist -p lucent-app
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (!(Test-Path $nsis)) { choco install nsis -y --no-progress }
+          $out = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/release").FullName
+          $exe = "$env:CARGO_TARGET_DIR\dist\lucent-obsidian.exe"
+          if ((Get-Item $exe).VersionInfo.ProductVersion -ne $env:VERSION) { throw 'EXE version mismatch' }
+          python scripts/avatar-notices.py "$out/Lucent-Licenses.txt"
+          if ($LASTEXITCODE) { throw 'Notices failed' }
+          Copy-Item $exe $out
+          & $nsis /V2 /INPUTCHARSET UTF8 "/DVERSION=$env:VERSION" "/DEXE=$exe" "/DNOTICES=$out\Lucent-Licenses.txt" "/DOUTFILE=$out\LucentAvatar-setup.exe" "$pwd\packaging\nsis\installer.nsi"
+          if ($LASTEXITCODE) { throw 'Installer failed' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-unsigned
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [plan, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-unsigned
+          path: release
+      - name: Install distribution Minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign and verify fixed files in a clean job
+        working-directory: release
+        env:
+          SIGNING_KEY: ${{ secrets.LUCENT_MINISIGN_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/avatar.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 -d > "$key"
+          unset SIGNING_KEY
+          for file in LucentAvatar-setup.exe lucent-obsidian.exe; do
+            test -s "$file" && test ! -L "$file"
+            minisign -S -s "$key" -m "$file" -t "$TAG $SOURCE_SHA $file"
+            minisign -V -P 'RWQv2pHaQYz4wwZ0sM1G4gcawRDh4diC1/7/u+xNtnpqQ2789cQ6n6yX' -m "$file"
+          done
+      - name: Publish only a complete verified release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/Ayoub-Yone/Lucent-Obsidian/releases/latest" --jq .tag_name)" = "v$VERSION"
+          name="LucentAvatar_${VERSION}_x64-setup.exe"
+          mv LucentAvatar-setup.exe "$name"
+          mv LucentAvatar-setup.exe.minisig "$name.minisig"
+          base64 -w0 "$name.minisig" > "$name.sig"
+          sha256sum "$name" lucent-obsidian.exe Lucent-Licenses.txt > SHA256SUMS
+          notes="Неофициальная сборка Lucent Obsidian $VERSION с выбором фото по ПКМ. Установщик для Windows x64 — $name. Исходный коммит Ayoub-Yone/Lucent-Obsidian@$SOURCE_SHA. Форк uvetal555-ux/Lucent-Obsidian@$GITHUB_SHA."
+          jq -n --arg version "$VERSION" --arg notes "$notes" --arg date "$(date -u +%FT%TZ)" \
+            --arg url "https://github.com/$repo/releases/download/$TAG/$name" --rawfile sig "$name.sig" \
+            --arg hash "$(sha256sum "$name" | cut -d' ' -f1)" \
+            '{version:$version,notes:$notes,pub_date:$date,platforms:{"windows-x86_64":{url:$url,signature:$sig,sha256:$hash}}}' > latest.json
+          gh release create "$TAG" --repo "$repo" --target "$GITHUB_SHA" --latest --title "Lucent Avatar $VERSION · Windows x64" --notes "$notes" \
+            "$name" "$name.sig" "$name.minisig" lucent-obsidian.exe lucent-obsidian.exe.minisig latest.json SHA256SUMS Lucent-Licenses.txt
+          echo "https://github.com/$repo/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

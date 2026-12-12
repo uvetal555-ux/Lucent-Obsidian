@@ -37,12 +37,12 @@ Name "${NAME}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\${NAME}"
 InstallDirRegKey HKCU "${UNINSTKEY}" "InstallLocation"
-BrandingText "${NAME} ${VERSION}"
+BrandingText "${NAME} ${VERSION} - Avatar (unofficial)"
 
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
-VIAddVersionKey "CompanyName" "Ayoub-Yone"
+VIAddVersionKey "CompanyName" "uvetal555-ux (unofficial fork)"
 VIAddVersionKey "LegalCopyright" "MIT"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -188,6 +188,9 @@ Section "Install"
     Abort
   ${EndIf}
 
+  !ifdef NOTICES
+    File "/oname=Lucent-Licenses.txt" "${NOTICES}"
+  !endif
   StrCpy $DesktopLnk 0
   !insertmacro RETIRE "Lucent"
   !insertmacro RETIRE "WinGloss"
@@ -204,7 +207,7 @@ Section "Install"
 
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${NAME}"
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "Ayoub-Yone"
+  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "uvetal555-ux (unofficial fork)"
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${BIN}$\""
   WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
@@ -235,6 +238,7 @@ Section "Uninstall"
     ExecShellWait "runas" "$INSTDIR\${BIN}" "--lucent-admin-keys off"
   ${EndIf}
   Delete "$INSTDIR\${BIN}"
+  Delete "$INSTDIR\Lucent-Licenses.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"

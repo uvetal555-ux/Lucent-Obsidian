@@ -18,8 +18,8 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Ayoub-Yone"
-      VALUE "FileDescription", "Lucent Obsidian"
+      VALUE "CompanyName", "uvetal555-ux (unofficial fork)"
+      VALUE "FileDescription", "Lucent Obsidian - Avatar"
       VALUE "FileVersion", VER_STRING
       VALUE "InternalName", "lucent-obsidian"
       VALUE "LegalCopyright", "Copyright (c) 2026 Ayoub-Yone. MIT License."
