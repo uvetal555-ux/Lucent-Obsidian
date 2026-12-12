@@ -63,12 +63,20 @@ pub struct Dock {
     pub edge: Option<DockEdge>,
 }
 
+impl Dock {
+    fn touches_reveal_edge(&self, cursor: POINT, edge: DockEdge) -> bool {
+        let span = if edge.vertical() { (self.window.top, self.window.bottom) } else { (self.window.left, self.window.right) };
+        at_reveal_edge(cursor, self.monitor, span, edge)
+    }
+}
+
 #[derive(Default)]
 struct State {
     generation: u64,
     docks: Vec<Dock>,
     auto_hide: bool,
     hide_on_fullscreen: bool,
+    hide_on_maximized: bool,
     game_mode: bool,
     edge: Option<DockEdge>,
     /// « Seulement sur le bureau »: an app window in front slides the dock away like auto-hide.
@@ -83,6 +91,7 @@ struct State {
 pub struct Rules {
     pub auto_hide: bool,
     pub hide_on_fullscreen: bool,
+    pub hide_on_maximized: bool,
     /// « Mode jeu »: a game in front (even windowed) hides the dock on its screen.
     pub game_mode: bool,
     pub edge: DockEdge,
@@ -104,6 +113,7 @@ impl Watch {
         let mut s = self.state.lock();
         s.generation += 1;
         (s.docks, s.auto_hide, s.hide_on_fullscreen, s.edge, s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others) = (docks, r.auto_hide, r.hide_on_fullscreen, Some(r.edge), r.desktop_only, r.fullscreen_reveal, r.game_mode, r.keep_others);
+        s.hide_on_maximized = r.hide_on_maximized;
         drop(s);
         self.poke();
     }
@@ -173,7 +183,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
     let mut last_tick = Instant::now();
     let mut was_gaming = false;
     loop {
-        let (docks, auto_hide, hide_full, edge, desktop_only, reveal, game_mode, keep_others) = {
+        let (docks, auto_hide, hide_full, hide_max, edge, desktop_only, reveal, game_mode, keep_others) = {
             let mut s = state.lock();
             if s.generation != generation {
                 generation = s.generation;
@@ -184,7 +194,7 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                     st.auto = AutoHide::default();
                 }
             }
-            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
+            (s.docks.clone(), s.auto_hide, s.hide_on_fullscreen, s.hide_on_maximized, s.edge.unwrap_or(DockEdge::Bottom), s.desktop_only, s.fullscreen_reveal, s.game_mode, s.keep_others)
         };
         let now = Instant::now();
         let front = unsafe { GetForegroundWindow() };
@@ -206,7 +216,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
         }
         for (i, (d, st)) in docks.iter().zip(per.iter_mut()).enumerate() {
-            let mut full = hide_full && should_hide_for(fg.as_ref(), d.monitor, d3d);
+            let edge = d.edge.unwrap_or(edge);
+            let maximized = maximized_on(fg.as_ref(), d.monitor);
+            let fullscreen = should_hide_for(fg.as_ref(), d.monitor, d3d);
+            let mut full = (hide_full && fullscreen) || (hide_max && maximized);
             full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
             if keep_others && docks.len() > 1 {
                 if full {
@@ -220,13 +233,15 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 st.cover = 0;
             }
             // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
-            // leaves it, then it hides again.
-            if full && reveal {
+            // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
+            // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
+            // over a fullscreen game: aiming low brought the bar up mid-game (#73).
+            if full && (reveal || (gaming && !fullscreen)) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
-                    let at_edge = at_reveal_edge(c, d.monitor, (d.window.left, d.window.right), d.edge.unwrap_or(edge));
+                    let at_edge = d.touches_reveal_edge(c, edge);
                     if st.peek {
-                        st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, d.edge.unwrap_or(edge));
+                        st.peek = at_edge || near_any(c, &d.rects, margin) || in_edge_gap(c, &d.rects, d.monitor, edge);
                     } else {
                         st.peek = st.dwell.step(at_edge, buttons_down(), c, now);
                     }
@@ -241,7 +256,6 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             if !full && d.hwnd != 0 && crate::overlay::keep_above_taskbar(windows::Win32::Foundation::HWND(d.hwnd as *mut _), d.window) {
                 eprintln!("lucent-obsidian: dock {i} put back over the Windows taskbar");
             }
-            let maximized = maximized_on(fg.as_ref(), d.monitor);
             if maximized != st.maximized {
                 st.maximized = maximized;
                 if !send(Event::Maximized(i, maximized)) {
@@ -276,8 +290,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             let Some(c) = cursor else { continue };
             let sample = AutoHideSample {
-                away: !d.rects.is_empty() && !near_any(c, &d.rects, margin) && !in_edge_gap(c, &d.rects, d.monitor, d.edge.unwrap_or(edge)),
-                at_edge: at_reveal_edge(c, d.monitor, (d.window.left, d.window.right), d.edge.unwrap_or(edge)),
+                away: !d.rects.is_empty() && !near_any(c, &d.rects, margin) && !in_edge_gap(c, &d.rects, d.monitor, edge),
+                at_edge: d.touches_reveal_edge(c, edge),
                 hold: d.hold || genie,
             };
             if let Some(effect) = st.auto.step(true, sample, now) {
@@ -314,7 +328,25 @@ mod tests {
 
     fn fg(class: &str, rect: RECT, zoomed: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false }
+        ForegroundInfo { class: class.into(), own_process: false, zoomed, has_caption: true, has_thick_frame: true, rect, monitor, game: false, wallpaper: false }
+    }
+
+    #[test]
+    fn the_reveal_zone_follows_each_monitor_edge() {
+        let monitor = RECT { left: 1920, top: -150, right: 3520, bottom: 750 };
+        let side = RECT { left: 1920, top: -100, right: 2550, bottom: 710 };
+        let horizontal = RECT { left: 1960, top: 440, right: 3490, bottom: 750 };
+        for (edge, window, cursor, outside_span) in [
+            (DockEdge::Left, side, POINT { x: 1920, y: 300 }, POINT { x: 1920, y: -130 }),
+            (DockEdge::Right, RECT { left: 2890, right: 3520, ..side }, POINT { x: 3519, y: 300 }, POINT { x: 3519, y: -130 }),
+            (DockEdge::Top, RECT { top: -150, bottom: 160, ..horizontal }, POINT { x: 2800, y: -150 }, POINT { x: 1930, y: -150 }),
+            (DockEdge::Bottom, horizontal, POINT { x: 2800, y: 749 }, POINT { x: 1930, y: 749 }),
+        ] {
+            let dock = Dock { monitor, window, ..Dock::default() };
+            assert!(dock.touches_reveal_edge(cursor, edge), "{edge:?}");
+            assert!(!dock.touches_reveal_edge(outside_span, edge), "{edge:?}");
+            assert!(!dock.touches_reveal_edge(POINT { x: 1919, y: 300 }, edge), "{edge:?}");
+        }
     }
 
     #[test]
@@ -337,15 +369,21 @@ mod tests {
     }
 }
 
-/// Every monitor's rect, in enumeration order: a change means a hot-plug, a move or a resolution change.
-fn monitor_rects() -> Vec<(i32, i32, i32, i32)> {
-    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
-        let out = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, i32, i32)>) };
+/// Every monitor's rect and work area, in enumeration order: a change means a hot-plug, a move, a resolution change,
+/// or the taskbar / appbars settling on the new size a little after it (a game that switched to 4:3 and back): the
+/// docks are placed again on the final work area, not on the one Windows reported mid-change.
+fn monitor_rects() -> Vec<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    type Out = Vec<(i32, i32, i32, i32, i32, i32, i32, i32)>;
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Out) };
         let r = unsafe { *r };
-        out.push((r.left, r.top, r.right, r.bottom));
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let w = if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() { info.rcWork } else { r };
+        out.push((r.left, r.top, r.right, r.bottom, w.left, w.top, w.right, w.bottom));
         BOOL(1)
     }
-    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut out: Out = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize));
     }
