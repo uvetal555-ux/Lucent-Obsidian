@@ -117,15 +117,7 @@ mod tests {
         assert!(verify_signature(b"x", "%%%").is_err());
     }
 
-    #[test]
-    fn avatar_channel_verifies_the_fork_key_and_rejects_tampering() {
-        assert_eq!(updater::FEED, "https://github.com/uvetal555-ux/Lucent-Obsidian/releases/latest/download/latest.json");
-        let mut sample = include_bytes!("../../../fork.pub").to_vec();
-        let signature = include_str!("../../../fork-check.sig");
-        verify_signature(&sample, signature).expect("fork's signed fixture");
-        sample[0] ^= 1;
-        assert!(verify_signature(&sample, signature).is_err());
-    }
+    mod avatar;
 
     /// A real fork installer and its `.sig`, signed with the same key: the check accepts it and refuses it
     /// with one byte changed. `cargo test -p lucent-app live_signature -- --ignored`.

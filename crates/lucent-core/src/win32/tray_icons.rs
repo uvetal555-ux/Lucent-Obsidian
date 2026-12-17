@@ -15,7 +15,7 @@
 //!    it exits, so an app seen for the very first time joins the list after the next sign-in.
 //!    Lucent never reads another process's memory: registry, process list and UIA only.
 //!
-//! Icons: the one the app shows now (`tray_host`: UniKey's V / E), else the executable's (SHGetFileInfo, bounded LRU), else one of the app's window icons
+//! Icons: the one the app shows now (`tray_host`: UniKey's V / E), else the executable's (its path, an icon key), else one of the app's window icons
 //! (WM_GETICON / GCLP_HICON), else the shell's `IconSnapshot`. An executable without an icon resource (the shell would
 //! answer with its blank program icon) takes the `IconSnapshot` first, then a window icon (`icon_order`). With none the dock
 //! draws a fallback glyph; an item is never dropped for lack of an icon.
@@ -87,7 +87,7 @@ pub struct TrayIcon {
     pub id: String,
     pub name: String,
     pub exe: String,
-    /// PNG data URL; None = the dock draws its fallback glyph.
+    /// PNG data URL (drawn at its own size) or an icon key (`apps_enum::icon_png`); None = the dock draws its fallback glyph.
     pub icon_png: Option<String>,
     /// Lives in the "hidden icons" overflow rather than on the taskbar.
     pub is_hidden_overflow: bool,
@@ -298,7 +298,7 @@ static ABSENT: Lazy<Mutex<Absent>> = Lazy::new(|| Mutex::new(Absent::default()))
 static OWN_ICON: Lazy<Mutex<LruCache<bool>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
 
 /// The executable carries an icon resource (index -1 only counts them). Cached per path in a bounded LRU.
-fn has_own_icon(exe: &str) -> bool {
+pub(crate) fn has_own_icon(exe: &str) -> bool {
     if let Some(hit) = OWN_ICON.lock().get(exe) {
         return hit;
     }
@@ -410,7 +410,8 @@ fn read_notify_settings() -> Vec<Entry> {
     out
 }
 
-/// (pid, lower-cased image path) of every process we can query.
+/// (pid, lower-cased image path) of every process. One that hides its path (a service's program in the user's session,
+/// such as NVIDIA's tray icon) is there under its bare file name: see `is_exe`.
 pub(crate) fn processes() -> Vec<(u32, String)> {
     let mut out = Vec::new();
     unsafe {
@@ -418,15 +419,29 @@ pub(crate) fn processes() -> Vec<(u32, String)> {
             let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut entry).is_ok();
             while ok {
-                if let Some(path) = apps_enum::process_image_path(entry.th32ProcessID) {
-                    out.push((entry.th32ProcessID, path.to_ascii_lowercase()));
-                }
+                let path = apps_enum::process_image_path(entry.th32ProcessID).unwrap_or_else(|| from_wide(&entry.szExeFile));
+                out.push((entry.th32ProcessID, path.to_ascii_lowercase()));
                 ok = Process32NextW(snap, &mut entry).is_ok();
             }
             let _ = CloseHandle(snap);
         }
     }
     out
+}
+
+/// Is this process (as `processes` names it) the program at `exe_lower`?
+fn is_exe(process: &str, exe_lower: &str) -> bool {
+    process == exe_lower || (!process.is_empty() && !process.contains('\\') && exe_lower.rsplit('\\').next() == Some(process))
+}
+
+/// The program of a process, lower case. One that hides its path is found by its file name among the tray apps Windows
+/// lists, else it goes by that name alone.
+pub(crate) fn exe_of(pid: u32) -> Option<String> {
+    if let Some(path) = apps_enum::process_image_path(pid) {
+        return Some(path.to_ascii_lowercase());
+    }
+    let name = processes().into_iter().find(|(p, _)| *p == pid)?.1;
+    Some(read_entries().into_iter().map(|e| e.exe.to_ascii_lowercase()).find(|exe| is_exe(&name, exe)).unwrap_or(name))
 }
 
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
@@ -444,7 +459,7 @@ fn running() -> Vec<(u32, String)> {
 }
 
 fn pids_of(exe_lower: &str) -> Vec<u32> {
-    processes().into_iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| pid).collect()
+    processes().into_iter().filter(|(_, p)| is_exe(p, exe_lower)).map(|(pid, _)| pid).collect()
 }
 
 fn own_exe() -> String {
@@ -488,27 +503,102 @@ fn remember_name(exe: &str, name: &str) {
 }
 
 fn live_entries() -> Vec<Entry> {
-    let running: HashSet<String> = running().into_iter().map(|(_, p)| p).collect();
+    let running = running_exes(&running());
     let mut seen = HashSet::new();
-    read_entries()
+    let mut out: Vec<Entry> = read_entries()
         .into_iter()
         .filter(|e| {
             let lower = e.exe.to_ascii_lowercase();
-            running.contains(&lower) && !is_shell_owned(&lower) && seen.insert(lower)
+            runs(&running, &lower) && !is_shell_owned(&lower) && seen.insert(lower)
         })
-        .collect()
+        .collect();
+    // Icons the apps sent the tray host that Windows has not listed (yet): Windows writes NotifyIconSettings late, or
+    // under the folder of an older version (Discord's app-x.y.z), and Windows 10 only at sign-out. They were missing.
+    out.extend(unlisted(&seen, tray_host::shown_exes(), &running).into_iter().map(|exe| Entry {
+        id: format!("live:{exe}"),
+        exe,
+        tooltip: String::new(),
+        promoted: false,
+        snapshot: None,
+    }));
+    out
+}
+
+fn running_exes(processes: &[(u32, String)]) -> HashSet<String> {
+    processes.iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// `is_exe` against every running process.
+fn runs(running: &HashSet<String>, exe_lower: &str) -> bool {
+    running.contains(exe_lower) || exe_lower.rsplit('\\').next().is_some_and(|name| running.contains(name))
+}
+
+/// The live tray apps still running that the registry list left out.
+fn unlisted(listed: &HashSet<String>, live: Vec<String>, running: &HashSet<String>) -> Vec<String> {
+    live.into_iter().filter(|exe| !listed.contains(exe) && runs(running, exe) && !is_shell_owned(exe)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
 // Listing
 // ---------------------------------------------------------------------------------------------
 
-/// A window icon of one of the app's processes (`hwnd:` keys go through the icon LRU).
+/// A window icon of one of the app's processes.
 fn window_icon_of(pids: &HashSet<u32>) -> Option<String> {
     windows_of(pids)
         .into_iter()
         .filter(|w| w.main_like)
-        .find_map(|w| apps_enum::icon_data_url(&format!("hwnd:{}", w.hwnd.0 as isize)))
+        .find_map(|w| apps_enum::window_icon_data_url(w.hwnd))
+}
+
+/// How far this small tray picture is from the app's own icon: the mean difference of a pixel, and that of the worst
+/// sixteenth of the picture (a badge, however small, shows there).
+fn difference(small: &image::RgbaImage, large: &image::RgbaImage) -> (f32, f32) {
+    let (w, h) = small.dimensions();
+    let scaled = image::imageops::resize(large, w, h, image::imageops::FilterType::Lanczos3);
+    let shown = |p: &image::Rgba<u8>| {
+        let alpha = p[3] as f32 / 255.0;
+        [p[0] as f32 * alpha, p[1] as f32 * alpha, p[2] as f32 * alpha, p[3] as f32]
+    };
+    let diff = |(a, b): (&image::Rgba<u8>, &image::Rgba<u8>)| shown(a).iter().zip(shown(b)).map(|(x, y)| (x - y).abs()).sum::<f32>() / 4.0;
+    let pixels: Vec<f32> = small.pixels().zip(scaled.pixels()).map(diff).collect();
+    let mean = |x0: u32, y0: u32, bw: u32, bh: u32| {
+        let sum: f32 = (y0..y0 + bh).map(|y| pixels[(y * w + x0) as usize..(y * w + x0 + bw) as usize].iter().sum::<f32>()).sum();
+        sum / (bw * bh) as f32
+    };
+    let (bw, bh) = ((w / 4).max(1), (h / 4).max(1));
+    let steps = |edge: u32, block: u32| (0..=edge - block).step_by((edge / 16).max(1) as usize);
+    let worst = steps(h, bh).flat_map(|y| steps(w, bw).map(move |x| (x, y))).map(|(x, y)| mean(x, y, bw, bh)).fold(0.0, f32::max);
+    (mean(0, 0, w, h), worst)
+}
+
+/// Can the app's own icon, sharp at any size, stand in for its tray picture? Limits measured on 60 tray pictures: the
+/// same drawing with other margins goes up to (39, 80), a warning badge is at (39, 153). An app that `repainted` its
+/// picture tells its state with it (UniKey's V / E): only a true copy will do.
+fn same_picture((mean, worst): (f32, f32), repainted: bool) -> bool {
+    if repainted { mean <= 10.0 && worst <= 20.0 } else { mean <= 40.0 && worst <= 85.0 }
+}
+
+/// The icon an app gave the tray, or its executable when that holds the same picture in a larger size.
+pub(crate) fn sharpest(icon: String, exe: &str, repainted: bool) -> String {
+    use std::hash::{Hash, Hasher};
+    static FAR: Lazy<Mutex<LruCache<(f32, f32)>>> = Lazy::new(|| Mutex::new(LruCache::new(apps_enum::ICON_CACHE_CAPACITY)));
+    let Some(data) = icon.strip_prefix("data:image/png;base64,") else { return icon };
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (data, exe).hash(&mut hash);
+    let key = format!("{:x}", hash.finish());
+    let known = FAR.lock().get(&key);
+    let far = known.unwrap_or_else(|| {
+        let decode = |png: Vec<u8>| image::load_from_memory(&png).ok().map(|i| i.to_rgba8());
+        let small = STANDARD.decode(data).ok().and_then(decode);
+        let large = apps_enum::icon_png(exe).and_then(decode);
+        let far = match (&small, &large) {
+            (Some(s), Some(l)) if s.width() < l.width() => difference(s, l),
+            _ => (f32::MAX, f32::MAX),
+        };
+        FAR.lock().insert(key, far);
+        far
+    });
+    if same_picture(far, repainted) { exe.to_string() } else { icon }
 }
 
 pub fn list() -> Vec<TrayIcon> {
@@ -518,15 +608,56 @@ pub fn list() -> Vec<TrayIcon> {
         reconcile(&entries, &names, complete);
     }
     let procs = running();
-    let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| p == exe_lower).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
+    let running = running_exes(&procs);
+    let pids = |exe_lower: &str| procs.iter().filter(|(_, p)| is_exe(p, exe_lower)).map(|(pid, _)| *pid).collect::<HashSet<u32>>();
     let own = own_exe();
     let seen = SEEN_NAMES.lock().clone();
     let now = Instant::now();
+    let mut covered_exes: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
+    // First emit live icons tracked directly by `tray_host` so multi-icon apps and live `szTip` tooltips stay intact.
+    for live in tray_host::live_icons() {
+        let lower = live.exe.to_ascii_lowercase();
+        if !runs(&running, &lower) || is_shell_owned(&lower) {
+            continue;
+        }
+        covered_exes.insert(lower.clone());
+        // Skip icons explicitly marked `NIS_HIDDEN` by their owner app.
+        if live.hidden {
+            continue;
+        }
+        let reg = entries.iter().find(|e| e.exe.to_ascii_lowercase() == lower);
+        let tip = live.tip.as_deref().filter(|s| !s.is_empty());
+        let name = tip
+            .and_then(|t| candidates_for(&live.exe, t).into_iter().next())
+            .or_else(|| seen.iter().find(|(exe, _)| *exe == lower).map(|(_, n)| n.clone()))
+            .unwrap_or_else(|| candidates_for(&live.exe, reg.map_or("", |r| r.tooltip.as_str())).into_iter().next().unwrap_or_default());
+        let icon_png = live.png.map(|icon| sharpest(icon, &live.exe, live.repainted)).or_else(|| {
+            icon_order(has_own_icon(&lower)).iter().find_map(|source| match source {
+                IconSource::Exe => Some(live.exe.clone()),
+                IconSource::Window => window_icon_of(&pids(&lower)),
+                IconSource::Snapshot => reg.and_then(|r| r.snapshot.as_ref()).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
+            })
+        });
+        if !live.clickable && lower != own {
+            tray_host::ask_again(&pids(&lower));
+        }
+        out.push(TrayIcon {
+            id: live.id,
+            name: apps_enum::tidy_name(&clean_name(&name)).to_string(),
+            is_self: lower == own,
+            exe: live.exe,
+            icon_png,
+            is_hidden_overflow: !reg.is_some_and(|r| r.promoted),
+            has_menu: live.clickable,
+        });
+    }
+
+    // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
     for e in entries {
         let lower = e.exe.to_ascii_lowercase();
-        if ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+        if covered_exes.contains(&lower) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
             continue;
         }
         let name = seen
@@ -534,9 +665,9 @@ pub fn list() -> Vec<TrayIcon> {
             .find(|(exe, _)| *exe == lower)
             .map(|(_, n)| n.clone())
             .unwrap_or_else(|| candidates_for(&e.exe, &e.tooltip).into_iter().next().unwrap_or_default());
-        let icon_png = tray_host::icon_of(&lower).or_else(|| {
+        let icon_png = tray_host::icon_of(&lower).map(|(icon, repainted)| sharpest(icon, &e.exe, repainted)).or_else(|| {
             icon_order(has_own_icon(&lower)).iter().find_map(|source| match source {
-                IconSource::Exe => apps_enum::icon_data_url(&e.exe),
+                IconSource::Exe => Some(e.exe.clone()),
                 IconSource::Window => window_icon_of(&pids(&lower)),
                 IconSource::Snapshot => e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
@@ -604,10 +735,16 @@ fn tray_items(uia: &IUIAutomation, hwnd: HWND) -> Vec<Item> {
     items
 }
 
-/// The hidden-icons flyout, when the user has it open.
+/// The hidden-icons flyout, when the user has it open (Windows 11 XAML island or Windows 10 overflow window).
 fn overflow_window() -> Option<HWND> {
-    let hwnd = unsafe { FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) }.ok()?;
-    unsafe { IsWindowVisible(hwnd) }.as_bool().then_some(hwnd)
+    for class in [w!("TopLevelWindowForOverflowXamlIsland"), w!("NotifyIconOverflowWindow")] {
+        if let Ok(hwnd) = unsafe { FindWindowW(class, None) } {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return Some(hwnd);
+            }
+        }
+    }
+    None
 }
 
 /// Tray items Windows currently exposes, plus whether the overflow was among them.
@@ -753,6 +890,11 @@ pub enum TrayHost {
     /// Electron `Tray` (O+Connect and other Electron apps): `WM_APP + 1`, wParam = icon id, lParam = mouse message; the
     /// click fires on the button down.
     Electron,
+    /// lxn / tailscale `walk` (Tailscale): `WM_USER + 3`, the first message walk allocates for its sink class;
+    /// NOTIFYICON_VERSION_4, a left click is NIN_SELECT with the cursor in wParam.
+    Walk,
+    /// H.NotifyIcon (WinUI / WPF apps such as WhatsApp): `WM_USER`, version 4 (lParam = mouse message, wParam = x, y).
+    HNotify,
 }
 
 /// The host a hidden, untitled top-level window stands for, from its class name.
@@ -762,10 +904,15 @@ pub fn tray_host(class: &str) -> Option<TrayHost> {
         Some(TrayHost::WinForms)
     } else if class.starts_with("WPFTaskbarIcon_") {
         Some(TrayHost::Wpf)
-    } else if class == "QTrayIconMessageWindowClass" {
+    // Qt 6 puts its version in the name: `Qt6112TrayIconMessageWindowClass` (Nextcloud), `Qt6121…` (Telegram).
+    } else if class == "QTrayIconMessageWindowClass" || (class.starts_with("Qt") && class.ends_with("TrayIconMessageWindowClass")) {
         Some(TrayHost::Qt)
     } else if class == "Electron_NotifyIconHostWindow" {
         Some(TrayHost::Electron)
+    } else if class == "WalkNotifyIconSink" {
+        Some(TrayHost::Walk)
+    } else if class.starts_with("H.NotifyIcon_") {
+        Some(TrayHost::HNotify)
     } else {
         None
     }
@@ -775,14 +922,17 @@ pub fn tray_host(class: &str) -> Option<TrayHost> {
 pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, isize)> {
     const NIN_SELECT: u32 = WM_USER;
     let (down, up) = (WM_LBUTTONDOWN as isize, WM_LBUTTONUP as isize);
+    let xy = ((y as u16 as usize) << 16) | x as u16 as usize;
     match host {
         TrayHost::WinForms => vec![(WM_USER + 1024, 0, down), (WM_USER + 1024, 0, up)],
         TrayHost::Wpf => vec![(WM_USER, 0, down), (WM_USER, 0, up)],
         // Version 4 reports a left click as NIN_SELECT only (Qt ignores the raw button messages there).
-        TrayHost::Qt => vec![(WM_APP + 101, ((y as u16 as usize) << 16) | x as u16 as usize, NIN_SELECT as isize)],
+        TrayHost::Qt => vec![(WM_APP + 101, xy, NIN_SELECT as isize)],
         // shortcut: 3 = the first Tray an Electron app creates (ids start at 2 + 1); an app that rebuilt its icon has a
         // later id, the click is then ignored and open_target falls through to relaunching the exe.
         TrayHost::Electron => vec![(WM_APP + 1, 3, down)],
+        TrayHost::Walk => vec![(WM_USER + 3, xy, NIN_SELECT as isize)],
+        TrayHost::HNotify => vec![(WM_USER, xy, down), (WM_USER, xy, up)],
     }
 }
 
@@ -791,7 +941,7 @@ pub fn tray_click_messages(host: TrayHost, x: i32, y: i32) -> Vec<(u32, usize, i
 fn host_rank(host: TrayHost) -> u8 {
     match host {
         TrayHost::WinForms => 0,
-        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron => 1,
+        TrayHost::Wpf | TrayHost::Qt | TrayHost::Electron | TrayHost::Walk | TrayHost::HNotify => 1,
     }
 }
 
@@ -890,9 +1040,16 @@ fn open_target(t: &Target) -> Result<Outcome, String> {
     if clicked {
         return Ok(Outcome::Invoked);
     }
-    // Packaged apps (WindowsApps) cannot be started from their image path.
+    // Many apps open their window on a double click only (Windows Security, CompactGUI, NVIDIA app, Focusrite: #92).
+    // The single click was the first half: the second makes it a double click, before any relaunch (which shows
+    // « already running » in single-instance apps).
+    if tray_host::clickable(&lower) && answered(&t.pids, &lower, || tray_host::click(&lower, Click::Double)) {
+        return Ok(Outcome::Invoked);
+    }
+    // Packaged apps (WindowsApps) cannot be started from their image path, nor can the program of a service.
     let packaged = lower.contains("\\windowsapps\\");
-    if !packaged && Path::new(&t.exe).is_file() && apps_enum::shell_open(&t.exe, None).is_ok() {
+    let service = !t.pids.is_empty() && t.pids.iter().all(|p| apps_enum::process_image_path(*p).is_none());
+    if !packaged && !service && Path::new(&t.exe).is_file() && apps_enum::shell_open(&t.exe, None).is_ok() {
         return Ok(Outcome::Launched);
     }
     if let Some(w) = main_window(&windows, false) {
@@ -964,6 +1121,15 @@ fn quit_target(t: &Target) -> Result<Outcome, String> {
 }
 
 fn target_by_id(id: &str) -> Result<Target, String> {
+    // Check live `tray_host` entries first because apps with multiple tray icons use per-icon live IDs.
+    if let Some(live) = tray_host::live_icons().into_iter().find(|l| l.id == id) {
+        let lower = live.exe.to_ascii_lowercase();
+        return Ok(Target {
+            pids: pids_of(&lower).into_iter().collect(),
+            candidates: candidates_for(&live.exe, live.tip.as_deref().unwrap_or("")),
+            exe: live.exe,
+        });
+    }
     let e = live_entries().into_iter().find(|e| e.id == id).ok_or_else(|| "this tray app is no longer running".to_string())?;
     let lower = e.exe.to_ascii_lowercase();
     Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
@@ -977,16 +1143,22 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
         return Err("lucent's own entry is handled by the dock".into());
     }
     let exe = target.exe.to_ascii_lowercase();
+    let clickable = tray_host::clickable_id(id) || tray_host::clickable(&exe);
     match action {
         Action::Open | Action::Settings => open_target(&target),
-        Action::Click if !tray_host::clickable(&exe) => open_target(&target),
+        Action::Click if !clickable => open_target(&target),
         Action::Click | Action::DoubleClick | Action::Menu => {
             let click = match action {
                 Action::Click => Click::Left,
                 Action::DoubleClick => Click::Double,
                 _ => Click::Right,
             };
-            if tray_host::click(&exe, click) { Ok(Outcome::Invoked) } else { Err("this app does not answer clicks on its icon".into()) }
+            // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup.
+            if tray_host::click_by_id(id, click) || tray_host::click(&exe, click) {
+                Ok(Outcome::Invoked)
+            } else {
+                Err("this app does not answer clicks on its icon".into())
+            }
         }
         Action::Quit => {
             let out = quit_target(&target);
@@ -999,6 +1171,47 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_icons_fill_in_what_the_registry_misses() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let listed = set(&[r"c:\a\steam.exe"]);
+        let running = set(&[r"c:\a\steam.exe", r"c:\d\app-2\discord.exe", r"c:\windows\explorer.exe"]);
+        let live = vec![r"c:\a\steam.exe".into(), r"c:\d\app-2\discord.exe".into(), r"c:\windows\explorer.exe".into(), r"c:\gone\quit.exe".into()];
+        assert_eq!(unlisted(&listed, live, &running), vec![r"c:\d\app-2\discord.exe".to_string()]);
+    }
+
+    #[test]
+    fn a_small_copy_of_the_app_icon_is_told_from_a_badge() {
+        // A blue disc on a clear square, as an app icon.
+        let large = image::RgbaImage::from_fn(128, 128, |x, y| {
+            let (dx, dy) = (x as f32 - 63.5, y as f32 - 63.5);
+            if dx.hypot(dy) < 60.0 { image::Rgba([40, 120, 220, 255]) } else { image::Rgba([0; 4]) }
+        });
+        let small = image::imageops::resize(&large, 16, 16, image::imageops::FilterType::Triangle);
+        let same = |picture: &image::RgbaImage, repainted| same_picture(difference(picture, &large), repainted);
+        assert!(same(&small, false) && same(&small, true));
+        // The same drawing with wider margins: sharp copy, unless the app changes its picture to say something.
+        let mut inset = image::RgbaImage::new(16, 16);
+        image::imageops::overlay(&mut inset, &image::imageops::resize(&large, 14, 14, image::imageops::FilterType::Triangle), 1, 1);
+        assert!(same(&inset, false) && !same(&inset, true));
+        let mut badge = small.clone();
+        for (x, y) in (11..15).flat_map(|x| (11..15).map(move |y| (x, y))) {
+            badge.put_pixel(x, y, image::Rgba([230, 30, 30, 255]));
+        }
+        assert!(!same(&badge, false) && !same(&badge, true), "an unread badge stays");
+        assert!(!same(&image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4])), false));
+    }
+
+    #[test]
+    fn a_process_that_hides_its_path_is_known_by_its_file_name() {
+        let nvidia = r"c:\program files\nvidia\nvdisplay.container.exe";
+        assert!(is_exe("nvdisplay.container.exe", nvidia) && is_exe(nvidia, nvidia));
+        assert!(!is_exe("container.exe", nvidia) && !is_exe("", nvidia));
+        assert!(!is_exe(r"d:\other\nvdisplay.container.exe", nvidia), "a path that can be read must be the same");
+        let running = running_exes(&[(1, "nvdisplay.container.exe".into()), (2, r"d:\other\steam.exe".into())]);
+        assert!(runs(&running, nvidia) && !runs(&running, r"c:\a\steam.exe"));
+    }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -1019,6 +1232,9 @@ mod tests {
         assert_eq!(tray_host("WindowsForms10.Window.8.app.0.141b42a_r6_ad1"), None, "a form, not the NotifyIcon window");
         assert_eq!(tray_host("WPFTaskbarIcon_6f2d0c1e-0000-0000-0000-000000000000"), Some(TrayHost::Wpf));
         assert_eq!(tray_host("QTrayIconMessageWindowClass"), Some(TrayHost::Qt));
+        assert_eq!(tray_host("Qt6112TrayIconMessageWindowClass"), Some(TrayHost::Qt), "Qt 6 names carry the version");
+        assert_eq!(tray_host("WalkNotifyIconSink"), Some(TrayHost::Walk));
+        assert_eq!(tray_host("H.NotifyIcon_63257895-59e9-4611-b803-a41ce832b4c0"), Some(TrayHost::HNotify));
         assert_eq!(tray_host("Electron_NotifyIconHostWindow"), Some(TrayHost::Electron));
         assert!(host_rank(TrayHost::Electron) > host_rank(TrayHost::WinForms));
         assert_eq!(tray_host("Chrome_WidgetWin_1"), None);
@@ -1028,6 +1244,8 @@ mod tests {
         // Version 4: NIN_SELECT with icon id 0 in the high word, the cursor in wParam (negative x on a left screen).
         assert_eq!(tray_click_messages(TrayHost::Qt, -5, 20), vec![(0x8065, (20 << 16) | 0xFFFB, 0x400)]);
         assert_eq!(tray_click_messages(TrayHost::Electron, 10, 20), vec![(0x8001, 3, 0x201)]);
+        assert_eq!(tray_click_messages(TrayHost::Walk, 10, 20), vec![(0x403, (20 << 16) | 10, 0x400)]);
+        assert_eq!(tray_click_messages(TrayHost::HNotify, 10, 20), vec![(0x400, (20 << 16) | 10, 0x201), (0x400, (20 << 16) | 10, 0x202)]);
     }
 
     #[test]
@@ -1144,15 +1362,16 @@ mod tests {
             eprintln!("tray: {} | overflow={} | self={} | icon={} | {}", t.name, t.is_hidden_overflow, t.is_self, t.icon_png.is_some(), t.exe);
         }
         // Listing must never reveal the tray or open an overflow. (The user may open the native
-        // flyout or move the mouse meanwhile: only transitions listing could cause are checked.)
-        assert_eq!(before.0, after.0, "Shell_TrayWnd visibility changed while listing");
+        // flyout or move the mouse, and a running dock may hide the taskbar again meanwhile: only
+        // transitions listing could cause are checked.)
+        assert!(before.0 || !after.0, "listing showed Shell_TrayWnd");
         assert!(before.1 || !after.1, "listing opened the hidden-icons flyout");
         assert!(before.2 || !after.2, "listing opened the legacy overflow window");
         let procs: HashSet<String> = processes().into_iter().map(|(_, p)| p).collect();
         let mut ids = HashSet::new();
         for t in &icons {
             assert!(ids.insert(t.id.clone()), "duplicate id {}", t.id);
-            assert!(procs.contains(&t.exe.to_ascii_lowercase()), "{} is not running", t.exe);
+            assert!(runs(&procs, &t.exe.to_ascii_lowercase()), "{} is not running", t.exe);
             assert!(!is_shell_owned(&t.exe.to_ascii_lowercase()));
             assert!(!t.name.is_empty(), "{}", t.exe);
         }
@@ -1208,5 +1427,13 @@ mod tests {
         assert!(!after.1 && !after.2, "an overflow window is showing");
         assert_eq!(before.3, after.3, "the cursor moved");
         drop(child);
+    }
+
+    #[test]
+    fn candidates_prioritize_short_live_tooltips() {
+        let short = candidates_for(r"C:\Program Files\App\tool.exe", "Status: Synced");
+        assert_eq!(short.first().map(String::as_str), Some("Status: Synced"));
+        let long = candidates_for(r"C:\Program Files\App\tool.exe", "This tooltip exceeds thirty-two characters in length");
+        assert_ne!(long.first().map(String::as_str), Some("This tooltip exceeds thirty-two characters in length"));
     }
 }

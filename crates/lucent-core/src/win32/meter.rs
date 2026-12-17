@@ -103,10 +103,17 @@ fn run() {
             continue;
         }
         // A new player, a new session (browser tab, track crossfade) or a new default device: look again every second.
-        let source = SOURCE.lock().clone();
-        if source != key || fresh.elapsed() > Duration::from_secs(1) {
-            ms = meters(&source);
-            key = source;
+        let refresh = {
+            let source = SOURCE.lock();
+            if *source != key {
+                key.clone_from(&source);
+                true
+            } else {
+                fresh.elapsed() > Duration::from_secs(1)
+            }
+        };
+        if refresh {
+            ms = meters(&key);
             fresh = Instant::now();
         }
         let v = ms.iter().filter_map(|m| unsafe { m.GetPeakValue() }.ok()).fold(0.0f32, f32::max).clamp(0.0, 1.0);
@@ -132,6 +139,23 @@ mod tests {
 
 #[cfg(test)]
 mod live {
+    /// Leak check: `cargo test -p lucent-core --lib live_meter_leak -- --ignored --nocapture`, memory watched outside.
+    #[test]
+    #[ignore]
+    fn live_meter_leak() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..3000 {
+            let n = super::meters("liner").len();
+            if i % 500 == 0 {
+                println!("{i} {n} {:?}", t.elapsed());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+
     /// Hand check with music playing: `cargo test -p lucent-core --lib live_meter -- --ignored --nocapture`.
     #[test]
     #[ignore]
